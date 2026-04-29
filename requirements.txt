@@ -1,0 +1,27 @@
+# Core ML
+torch>=2.1.0
+transformers==4.41.2
+tokenizers>=0.19.0
+huggingface-hub>=0.23.0
+
+# Dimensionality reduction & clustering
+umap-learn==0.5.6
+# hdbscan==0.8.33
+scikit-learn>=1.3.0
+
+# Data & numerics
+numpy>=1.24.0
+pandas>=2.0.0
+
+# LLM APIs (at least one required)
+google-generativeai>=0.7.0
+groq>=0.9.0
+mistralai>=0.0.11
+requests>=2.31.0  # For HuggingFace API
+
+# Web app
+gradio>=4.37.0
+plotly>=5.20.0
+
+# Utilities
+python-dotenv>=1.0.0
