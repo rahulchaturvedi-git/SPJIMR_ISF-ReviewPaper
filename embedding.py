@@ -1,5 +1,11 @@
 """
 embedding.py — SPECTER2 embedding generation with caching.
+
+Uses AutoAdapterModel (from the `adapters` library) with the allenai/specter2
+proximity adapter, which is the correct way to load SPECTER2 for document
+similarity and clustering tasks.
+
+Reference: https://huggingface.co/allenai/specter2
 """
 
 import os
@@ -15,6 +21,7 @@ CACHE_DIR = Path("cache")
 CACHE_DIR.mkdir(exist_ok=True)
 
 MODEL_NAME = "allenai/specter2_base"
+ADAPTER_NAME = "allenai/specter2"   # proximity adapter (for similarity / clustering)
 
 
 def _get_cache_key(texts: list[str]) -> str:
@@ -29,13 +36,14 @@ def load_or_generate_embeddings(
     batch_size: int = 16,
 ) -> np.ndarray:
     """
-    Generate SPECTER2 embeddings for each paper's combined_text.
+    Generate SPECTER2 embeddings for each paper's combined_text_raw.
     Caches result to disk (pickle). Uses DOI as identity for mapping.
 
     Returns:
         np.ndarray of shape (n_papers, embedding_dim)
     """
-    texts = df["combined_text"].tolist()
+    # Use combined_text_raw (original casing) for embeddings
+    texts = df["combined_text_raw"].tolist()
     cache_key = _get_cache_key(texts)
 
     if cache_path is None:
@@ -60,17 +68,30 @@ def load_or_generate_embeddings(
 
 def _generate_specter2_embeddings(texts: list[str], batch_size: int = 16) -> np.ndarray:
     """
-    Use HuggingFace transformers to generate SPECTER2 embeddings.
-    Runs on CPU; GPU will be used automatically if available.
+    Generate SPECTER2 embeddings using AutoAdapterModel with the proximity adapter.
+
+    The adapters library allows loading task-specific adapter weights on top of
+    the base SPECTER2 model. The 'proximity' adapter is appropriate for
+    document similarity and clustering tasks.
+
+    Runs on CPU; GPU is used automatically if available.
     """
-    from transformers import AutoTokenizer, AutoModel
+    from adapters import AutoAdapterModel
+    from transformers import AutoTokenizer
     import torch
 
-    device = "cuda" if __import__("torch").cuda.is_available() else "cpu"
+    device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"[Embedding] Using device: {device}")
 
     tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
-    model = AutoModel.from_pretrained(MODEL_NAME).to(device)
+
+    # Load base model using adapters' AutoAdapterModel (not transformers AutoModel)
+    model = AutoAdapterModel.from_pretrained(MODEL_NAME)
+
+    # Load and activate the proximity adapter from the Hub
+    model.load_adapter(ADAPTER_NAME, source="hf", load_as="proximity", set_active=True)
+
+    model.to(device)
     model.eval()
 
     all_embeddings = []
@@ -87,12 +108,15 @@ def _generate_specter2_embeddings(texts: list[str], batch_size: int = 16) -> np.
             ).to(device)
 
             outputs = model(**inputs)
-            # Use CLS token embedding (first token)
+            # Use CLS token embedding (first token of last hidden state)
             batch_emb = outputs.last_hidden_state[:, 0, :].cpu().numpy()
             all_embeddings.append(batch_emb)
 
             if (i // batch_size) % 5 == 0:
-                print(f"[Embedding] Processed {min(i + batch_size, len(texts))}/{len(texts)} papers")
+                print(
+                    f"[Embedding] Processed "
+                    f"{min(i + batch_size, len(texts))}/{len(texts)} papers"
+                )
 
     embeddings = np.vstack(all_embeddings)
     print(f"[Embedding] Done. Embedding shape: {embeddings.shape}")

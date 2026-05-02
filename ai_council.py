@@ -1,16 +1,20 @@
 """
-ai_council.py — Multi-agent AI Council for label validation and selection.
+ai_council.py — Single-LLM multi-criteria evaluation for label selection.
 
-Three agents evaluate each candidate label using LLM scoring with temperature=0:
-  Agent 1: Semantic Similarity (0.40 weight) — Does label match paper content?
-  Agent 2: Keyword Coverage (0.30 weight) — Does label capture key topics?
-  Agent 3: Clarity & Academic Quality (0.30 weight) — Is label professional & clear?
+This module evaluates candidate cluster labels using ONE LLM called three times,
+each time with a different scoring criterion (not three separate agents or models):
+
+  Criterion 1: Semantic Similarity  (0.40 weight) — Does label match paper content?
+  Criterion 2: Keyword Coverage     (0.30 weight) — Does label capture key topics?
+  Criterion 3: Clarity & Quality    (0.30 weight) — Is label professional & clear?
+
+All LLM calls use temperature=0 for reproducibility.
 
 Scoring:
-- Each agent asks LLM to score 0-1 (with explicit instruction for numeric only)
-- Scores are normalized from LLM's natural 0.6-1.0 range to spread them out
-- Final score = weighted average of 3 agents
-- Winner = highest final score among 3 candidates
+- Each criterion prompts the LLM to score 0–1 with an explicit numeric output rule.
+- Raw LLM scores are normalised from their natural 0.6–1.0 range to spread them out.
+- Final score = weighted average across 3 criteria.
+- Winner = candidate label with highest final score.
 """
 
 import os
@@ -51,7 +55,7 @@ def agent_semantic(cluster_id: int, label: str, top_papers: list[dict]) -> Tuple
     
     # Build paper context
     paper_context = "\n".join(
-        f"- {p['title']}: {p['abstract'][:300]}"
+        f"- {p['title']}: {p['abstract'][:500]}"
         for p in top_papers[:5]  # Top 5 papers
     )
     

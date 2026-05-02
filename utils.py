@@ -72,9 +72,11 @@ def build_cluster_summary(
     top_papers: dict,
     coherence: dict,
     silhouette: float,
+    tccm_results: Optional[dict] = None,
 ) -> pd.DataFrame:
     """
     Build per-cluster summary DataFrame.
+    Optionally includes TCCM classification columns and top keywords if tccm_results provided.
     """
     rows = []
     for cid, result in cluster_results.items():
@@ -88,7 +90,10 @@ def build_cluster_summary(
         if winning in candidates:
             council_scores = candidates[winning]["scores"]
 
-        rows.append({
+        # TCCM + keywords
+        tccm = (tccm_results or {}).get(cid, {})
+
+        row = {
             "Cluster_ID": cid,
             "Final_Label": result["final_label"],
             "Winning_Approach": winning,
@@ -105,11 +110,18 @@ def build_cluster_summary(
             "Score_Final": council_scores.get("final", 0),
             "Label_Confidence": result.get("label_confidence", 0),
             "Cluster_Coherence": round(coh, 4),
+            "TCCM_Theory": tccm.get("theory", ""),
+            "TCCM_Context": tccm.get("context", ""),
+            "TCCM_Characteristics": tccm.get("characteristics", ""),
+            "TCCM_Methodology": tccm.get("methodology", ""),
+            "Top_Keywords": ", ".join(tccm.get("keywords", [])),
             "Justification": result.get("justification", ""),
-        })
+        }
+        rows.append(row)
 
     df = pd.DataFrame(rows).sort_values("Cluster_ID").reset_index(drop=True)
     return df
+
 
 
 def print_metrics_report(
@@ -235,18 +247,26 @@ def extract_numeric_score(text: str) -> float:
 
 def normalize_score(raw_score: float) -> float:
     """
-    Normalize scores to spread them out.
-    
-    LLMs tend to cluster scores between 0.7-1.0 (avoid extreme penalties).
-    This scaling expands the range while keeping [0, 1] bounds.
-    
-    Formula: normalized = (raw_score - 0.6) / 0.4, clamped to [0, 1]
-    
-    Examples:
-    - raw 0.6 → normalized 0.0
-    - raw 0.8 → normalized 0.5
-    - raw 1.0 → normalized 1.0
-    - raw 0.5 → normalized -0.25 → clamped to 0.0
+    Linearly re-scale a raw LLM score from the observed [0.6, 1.0] range into [0.0, 1.0].
+
+    WHY: LLMs rarely give scores below 0.6 — they avoid harsh penalties even for
+    mediocre outputs. This causes all three candidate labels to receive nearly identical
+    raw scores, making the winner selection meaningless. By re-scaling, we amplify the
+    differences between candidates so that the best label wins by a meaningful margin.
+
+    FORMULA:
+        normalized = (raw_score - 0.6) / 0.4   →   clamped to [0.0, 1.0]
+
+    EXAMPLES:
+        raw 0.60 → normalized 0.00  (floor — LLM's minimum realistic score)
+        raw 0.70 → normalized 0.25
+        raw 0.80 → normalized 0.50
+        raw 0.90 → normalized 0.75
+        raw 1.00 → normalized 1.00  (ceiling — perfect match)
+        raw 0.50 → clamped to 0.00  (below realistic range)
+
+    NOTE: This is a heuristic calibration, not a statistically validated mapping.
+    It is applied consistently to all three criteria, so relative rankings are preserved.
     """
     normalized = (raw_score - 0.6) / 0.4
     return max(0.0, min(normalized, 1.0))

@@ -3,10 +3,12 @@ app.py — Gradio web application for SPECTER2-based scientific topic modelling.
 
 Pipeline:
   CSV Upload → Preprocessing → SPECTER2 Embeddings → UMAP → HDBSCAN →
-  Top Papers → LLM Label Generation (3 approaches) → AI Council → Results
+  Top Papers → LLM Label Generation (3 approaches) → AI Council →
+  TCCM Classification → KeyBERT Keywords → Results
 """
 
 import os
+import io
 import sys
 import traceback
 import numpy as np
@@ -22,8 +24,10 @@ from embedding import load_or_generate_embeddings
 from clustering import auto_cluster, get_top_papers, compute_silhouette, compute_cluster_coherence
 from labeling import generate_all_labels
 from ai_council import run_council, compute_label_confidence
+from tccm_classifier import run_tccm_for_all_clusters
 
 load_env()
+
 
 # ─── PIPELINE ────────────────────────────────────────────────────────────────
 
@@ -32,7 +36,7 @@ def run_full_pipeline(csv_file, progress=gr.Progress(track_tqdm=True)):
     try:
         # ── Step 1: Preprocessing
         progress(0.05, desc="🔍 Preprocessing CSV...")
-        df = load_and_preprocess(csv_file.name)
+        df, preprocess_stats = load_and_preprocess(csv_file.name)
 
         # ── Step 2: Embeddings
         progress(0.15, desc="🧬 Generating SPECTER2 embeddings (may take a few minutes)...")
@@ -56,7 +60,7 @@ def run_full_pipeline(csv_file, progress=gr.Progress(track_tqdm=True)):
         cluster_results = {}
 
         for idx, cid in enumerate(cluster_ids):
-            pct = 0.60 + 0.35 * (idx / max(len(cluster_ids), 1))
+            pct = 0.60 + 0.28 * (idx / max(len(cluster_ids), 1))
             progress(pct, desc=f"🤖 Labeling cluster {idx+1}/{len(cluster_ids)}...")
 
             papers = top_papers[cid]
@@ -71,23 +75,38 @@ def run_full_pipeline(csv_file, progress=gr.Progress(track_tqdm=True)):
                 "n_papers": n_papers,
             }
 
+        # ── TCCM classification + keywords
+        progress(0.90, desc="🏷️ Running TCCM classification + keyword extraction...")
+        # Build per-cluster clean texts for KeyBERT
+        clean_texts_by_cluster = {}
+        for cid in cluster_ids:
+            mask = labels == cid
+            clean_texts_by_cluster[cid] = df[mask]["combined_text_clean"].tolist()
+
+        tccm_results = run_tccm_for_all_clusters(top_papers, clean_texts_by_cluster)
+
         # ── Step 8: Build outputs
         progress(0.97, desc="📋 Compiling results...")
         paper_df = build_paper_results(df, labels, cluster_results)
-        cluster_df = build_cluster_summary(cluster_results, top_papers, coherence, silhouette)
+        cluster_df = build_cluster_summary(
+            cluster_results, top_papers, coherence, silhouette, tccm_results
+        )
 
         print_metrics_report(silhouette, coherence, cluster_results, labels)
 
         # ── Scatter plot
         fig = _make_scatter(df, reduced_2d, labels, cluster_results)
 
+        # ── Dataset Overview
+        overview_md = _build_overview_md(preprocess_stats)
+
         # ── Metrics string
         avg_coherence = float(np.mean(list(coherence.values()))) if coherence else 0
         avg_confidence = float(np.mean([
             r.get("label_confidence", 0) for r in cluster_results.values()
         ])) if cluster_results else 0
-
         n_noise = int(np.sum(labels == -1))
+
         metrics_md = (
             f"### 📊 Research Metrics\n"
             f"| Metric | Value |\n|---|---|\n"
@@ -99,12 +118,23 @@ def run_full_pipeline(csv_file, progress=gr.Progress(track_tqdm=True)):
             f"| Avg Label Confidence | **{avg_confidence:.4f}** |\n"
         )
 
+        # ── Council comparison table
+        council_md = _build_council_md(cluster_results)
+
+        # ── CSV bytes for download
+        paper_csv = paper_df.to_csv(index=False)
+        cluster_csv = cluster_df.to_csv(index=False)
+
         progress(1.0, desc="✅ Done!")
         return (
             cluster_df,
             paper_df,
             fig,
             metrics_md,
+            overview_md,
+            council_md,
+            paper_csv,
+            cluster_csv,
             gr.update(visible=True),
         )
 
@@ -112,6 +142,64 @@ def run_full_pipeline(csv_file, progress=gr.Progress(track_tqdm=True)):
         tb = traceback.format_exc()
         print(f"[Pipeline Error] {tb}")
         raise gr.Error(f"Pipeline failed: {str(e)}\n\nDetails:\n{tb}")
+
+
+# ─── HELPER BUILDERS ─────────────────────────────────────────────────────────
+
+def _build_overview_md(stats: dict) -> str:
+    """Build a markdown table summarising dataset preprocessing statistics."""
+    total = stats.get("total", 0)
+    missing_abs = stats.get("missing_abstracts", 0)
+    dupes = stats.get("duplicates_removed", 0)
+    final = stats.get("final_count", 0)
+    cleaned = total - final - dupes
+
+    return (
+        f"### 📂 Dataset Overview\n"
+        f"| Stage | Count |\n|---|---|\n"
+        f"| Papers in CSV | **{total}** |\n"
+        f"| Missing abstracts | **{missing_abs}** |\n"
+        f"| Duplicates removed | **{dupes}** |\n"
+        f"| Short / invalid texts removed | **{max(0, cleaned)}** |\n"
+        f"| **Papers used for analysis** | **{final}** |\n"
+    )
+
+
+def _build_council_md(cluster_results: dict) -> str:
+    """Build a markdown comparison table of AI Council scores per cluster."""
+    if not cluster_results:
+        return ""
+
+    rows = []
+    for cid, result in sorted(cluster_results.items()):
+        candidates = result.get("candidates", {})
+        winner = result.get("winning_approach", "")
+        for approach, eval_data in candidates.items():
+            sc = eval_data.get("scores", {})
+            is_winner = "✅" if approach == winner else ""
+            rows.append({
+                "Cluster": cid,
+                "Approach": approach,
+                "Label (truncated)": eval_data.get("label", "")[:45],
+                "Semantic": f"{sc.get('semantic', 0):.2f}",
+                "Keyword": f"{sc.get('keyword', 0):.2f}",
+                "Clarity": f"{sc.get('clarity', 0):.2f}",
+                "Final": f"{sc.get('final', 0):.3f}",
+                "Winner": is_winner,
+            })
+
+    if not rows:
+        return ""
+
+    lines = ["### 🏛️ AI Council Score Comparison\n"]
+    lines.append("| Cluster | Approach | Label | Semantic | Keyword | Clarity | Final | Winner |")
+    lines.append("|---|---|---|---|---|---|---|---|")
+    for r in rows:
+        lines.append(
+            f"| {r['Cluster']} | {r['Approach']} | {r['Label (truncated)']} "
+            f"| {r['Semantic']} | {r['Keyword']} | {r['Clarity']} | {r['Final']} | {r['Winner']} |"
+        )
+    return "\n".join(lines)
 
 
 def _make_scatter(df, reduced_2d, labels, cluster_results):
@@ -137,7 +225,6 @@ def _make_scatter(df, reduced_2d, labels, cluster_results):
     noise_mask = plot_df["cluster"] == "Noise"
     fig = go.Figure()
 
-    # Plot non-noise clusters
     non_noise = plot_df[~noise_mask]
     cluster_names = sorted(non_noise["cluster"].unique())
     colors = px.colors.qualitative.Alphabet + px.colors.qualitative.Dark24
@@ -153,7 +240,6 @@ def _make_scatter(df, reduced_2d, labels, cluster_results):
             marker=dict(size=5, color=colors[i % len(colors)], opacity=0.75),
         ))
 
-    # Plot noise
     if noise_mask.any():
         ndata = plot_df[noise_mask]
         fig.add_trace(go.Scatter(
@@ -169,12 +255,7 @@ def _make_scatter(df, reduced_2d, labels, cluster_results):
         title="UMAP 2D Projection — Colored by Cluster",
         xaxis_title="UMAP Dimension 1",
         yaxis_title="UMAP Dimension 2",
-        legend=dict(
-            font=dict(size=10),
-            itemsizing="constant",
-            orientation="v",
-            x=1.01,
-        ),
+        legend=dict(font=dict(size=10), itemsizing="constant", orientation="v", x=1.01),
         height=620,
         plot_bgcolor="#0f1117",
         paper_bgcolor="#0f1117",
@@ -184,6 +265,24 @@ def _make_scatter(df, reduced_2d, labels, cluster_results):
         margin=dict(l=40, r=200, t=50, b=40),
     )
     return fig
+
+
+# ─── DOWNLOAD HANDLER ────────────────────────────────────────────────────────
+
+def download_paper_csv(csv_text: str):
+    """Return paper results CSV as a downloadable file."""
+    path = "/tmp/paper_results.csv"
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(csv_text)
+    return path
+
+
+def download_cluster_csv(csv_text: str):
+    """Return cluster summary CSV as a downloadable file."""
+    path = "/tmp/cluster_summary.csv"
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(csv_text)
+    return path
 
 
 # ─── GRADIO UI ───────────────────────────────────────────────────────────────
@@ -333,13 +432,14 @@ thead th {
 HEADER_HTML = """
 <div style="text-align:center; padding: 1rem 0 0.5rem;">
   <div class="main-title">Scientific Topic Modelling</div>
-  <div class="subtitle">SPECTER2 · UMAP · HDBSCAN · AI Council</div>
+  <div class="subtitle">SPECTER2 · UMAP · HDBSCAN · AI Council · TCCM</div>
   <div style="display:flex; flex-wrap:wrap; justify-content:center; gap:0.3rem; margin:1rem 0;">
     <div class="pipeline-badge">① SPECTER2 Embeddings</div>
     <div class="pipeline-badge">② UMAP Reduction</div>
     <div class="pipeline-badge">③ HDBSCAN Clustering</div>
     <div class="pipeline-badge">④ LLM Label Generation</div>
-    <div class="pipeline-badge">⑤ AI Council Validation</div>
+    <div class="pipeline-badge">⑤ AI Council Scoring</div>
+    <div class="pipeline-badge">⑥ TCCM Classification</div>
   </div>
 </div>
 """
@@ -348,9 +448,9 @@ INSTRUCTIONS_MD = """
 ### How to use
 
 1. **Prepare your CSV** — Scopus export format with columns: `Title`, `Abstract`, `DOI`
-2. **Set API keys** — Add `GEMINI_API_KEY` or `GROQ_API_KEY` to your `.env` file
+2. **Set API keys** — Add `GROQ_API_KEY` to your `.env` file
 3. **Upload & Run** — Click *Run Pipeline* and wait for results
-4. **Explore** — Browse cluster labels, top papers, UMAP plot, and AI Council scores
+4. **Explore** — Browse cluster labels, top papers, UMAP plot, AI Council scores, TCCM, and keywords
 
 ### Requirements
 - Minimum **50 papers** recommended
@@ -358,17 +458,23 @@ INSTRUCTIONS_MD = """
 - First run downloads SPECTER2 model (~440 MB) — subsequent runs use cache
 
 ### Output Tabs
-- **📋 Cluster Summary** — Final labels, top 3 papers, AI Council scores per cluster
+- **📋 Cluster Summary** — Final labels, TCCM, keywords, AI Council scores per cluster
 - **📄 Paper Results** — Every paper with its assigned cluster and label
 - **🗺️ UMAP Plot** — Interactive 2D scatter with hover tooltips
 - **📊 Metrics** — Silhouette score, cluster coherence, label confidence
+- **🏛️ AI Council** — Per-label score breakdown for all candidates
+- **📂 Dataset Overview** — Preprocessing statistics
 """
 
 
 def build_app():
-    with gr.Blocks() as demo:
+    with gr.Blocks(css=CSS) as demo:
 
         gr.HTML(HEADER_HTML)
+
+        # ── Hidden state for CSV content
+        paper_csv_state = gr.State("")
+        cluster_csv_state = gr.State("")
 
         with gr.Row():
             with gr.Column(scale=1):
@@ -389,6 +495,9 @@ def build_app():
                     wrap=True,
                     interactive=False,
                 )
+                with gr.Row():
+                    dl_cluster_btn = gr.Button("⬇️  Download Cluster Summary CSV", size="sm")
+                    dl_cluster_file = gr.File(label="Cluster CSV", visible=False)
 
             with gr.Tab("📄 Paper Results"):
                 paper_table = gr.DataFrame(
@@ -396,6 +505,9 @@ def build_app():
                     wrap=True,
                     interactive=False,
                 )
+                with gr.Row():
+                    dl_paper_btn = gr.Button("⬇️  Download Paper Results CSV", size="sm")
+                    dl_paper_file = gr.File(label="Paper CSV", visible=False)
 
             with gr.Tab("🗺️ UMAP Plot"):
                 scatter_plot = gr.Plot(label="2D UMAP Projection")
@@ -403,10 +515,33 @@ def build_app():
             with gr.Tab("📊 Research Metrics"):
                 metrics_md = gr.Markdown("")
 
+            with gr.Tab("🏛️ AI Council"):
+                council_md = gr.Markdown("")
+
+            with gr.Tab("📂 Dataset Overview"):
+                overview_md = gr.Markdown("")
+
         run_btn.click(
             fn=run_full_pipeline,
             inputs=[csv_input],
-            outputs=[cluster_table, paper_table, scatter_plot, metrics_md, status_box],
+            outputs=[
+                cluster_table, paper_table, scatter_plot, metrics_md,
+                overview_md, council_md,
+                paper_csv_state, cluster_csv_state,
+                status_box,
+            ],
+        )
+
+        # Download handlers
+        dl_paper_btn.click(
+            fn=download_paper_csv,
+            inputs=[paper_csv_state],
+            outputs=[dl_paper_file],
+        )
+        dl_cluster_btn.click(
+            fn=download_cluster_csv,
+            inputs=[cluster_csv_state],
+            outputs=[dl_cluster_file],
         )
 
     return demo
@@ -417,5 +552,5 @@ if __name__ == "__main__":
     app.launch(
         server_name="0.0.0.0",
         server_port=7860,
-        share=False,
+        share=True,
     )

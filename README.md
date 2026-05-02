@@ -107,14 +107,15 @@ Minimum recommended: **50 papers**. Best results: **200–5,000 papers**.
 
 ### Step 3 — UMAP
 - Metric: cosine (appropriate for text embeddings)
-- Default: `n_neighbors=30`, `min_dist=0.1`, `n_components=10`
+- Default: `n_neighbors=15`, `min_dist=0.1`, `n_components=10`
 - Also computes 2D projection for visualization
 
 ### Step 4 — HDBSCAN
-- `min_cluster_size=20`, `max_cluster_size=120`, `metric=euclidean`
+- `min_cluster_size=10`, `max_cluster_size=60`, `metric=euclidean`
 - Auto-tuning:
   - **Too few clusters (<15)**: reduces `min_cluster_size`, then re-tunes UMAP
-  - **Too many clusters (>30)**: merges clusters by centroid cosine similarity
+  - **Too many clusters (>30)**: first re-runs HDBSCAN with higher `min_cluster_size`;
+    falls back to centroid cosine merge (only if similarity > 0.6)
 - Target: **15–30 final clusters**
 
 ### Step 5 — Top Papers
@@ -128,9 +129,13 @@ Minimum recommended: **50 papers**. Best results: **200–5,000 papers**.
 All approaches include the multi-topic instruction:
 > *"If this cluster contains papers from multiple distinct subtopics, produce a compound label that explicitly includes the main subtopics (e.g., 'Reinforcement Learning & Knowledge Graphs')"*
 
-### Step 7 — AI Council (3 Agents)
-| Agent | Evaluates | Weight |
-|-------|-----------|--------|
+### Step 7 — AI Council (Single-LLM Multi-Criteria)
+
+This system uses **one LLM called three times**, each with a different scoring criterion.
+It is NOT a multi-agent or multi-model system.
+
+| Criterion | Evaluates | Weight |
+|-----------|-----------|--------|
 | Semantic Similarity | Label alignment with cluster content | 40% |
 | Keyword Coverage | Key topics covered by label | 30% |
 | Clarity & Academic Quality | Conciseness, meaningfulness, publication-readiness | 30% |
@@ -231,10 +236,11 @@ pinned: false
 If you use this tool in research, please cite the SPECTER2 model:
 
 ```bibtex
-@inproceedings{specter2022cohan,
-  title={SPECTER: Document-level Representation Learning using Citation-informed Transformers},
-  author={Cohan, Arman and Feldman, Sergey and Beltagy, Iz and Downey, Doug and Weld, Daniel},
-  booktitle={ACL},
-  year={2020}
+@inproceedings{specter2_2023,
+  title     = {SciRepEval: A Multi-Format Benchmark for Scientific Document Representations},
+  author    = {Singh, Amanpreet and D'Arcy, Mike and Cohan, Arman and Downey, Doug and Feldman, Sergey},
+  booktitle = {EMNLP},
+  year      = {2023},
+  url       = {https://aclanthology.org/2023.emnlp-main.527}
 }
 ```

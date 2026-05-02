@@ -73,6 +73,7 @@ def _call_groq(prompt: str, system: str, api_key: str) -> str:
         model="llama-3.1-8b-instant",
         messages=messages,
         max_tokens=200,
+        temperature=0,
     )
     return response.choices[0].message.content.strip()
 
@@ -272,7 +273,7 @@ def generate_keyword_label(cluster_id: int, top_papers: list[dict]) -> str:
         return cached
 
     text_block = "\n".join(
-        f"- {p['title']}: {p['abstract'][:300]}" for p in top_papers
+        f"- {p['title']}: {p['abstract'][:500]}" for p in top_papers
     )
     prompt = f"""You are an expert scientific text analyst.
 
@@ -312,7 +313,7 @@ def generate_descriptive_label(cluster_id: int, top_papers: list[dict]) -> str:
         return cached
 
     text_block = "\n".join(
-        f"Paper {i+1}: {p['title']}\nAbstract: {p['abstract'][:400]}"
+        f"Paper {i+1}: {p['title']}\nAbstract: {p['abstract'][:500]}"
         for i, p in enumerate(top_papers)
     )
     prompt = f"""You are an academic research analyst.
@@ -375,8 +376,6 @@ Output: Only the label (no explanation, no punctuation except &).
     print(f"[Labeling] Concise label: '{label}' ({word_count} words)")
     if word_count > 6:
         print(f"[Labeling] ERROR: Concise label exceeds 6 words: {word_count}")
-    _save_cache(key, label)
-    return label
     _save_cache(key, label)
     return label
 
