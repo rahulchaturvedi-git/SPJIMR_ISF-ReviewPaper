@@ -1,7 +1,7 @@
 # Core ML
 torch>=2.1.0
 transformers>=4.40,<4.42
-adapters==0.2.2         # Required for AutoAdapterModel (SPECTER2 adapter loading)
+adapters>=1.0.0         # Supports modern huggingface-hub versions
 tokenizers>=0.19.0
 huggingface-hub>=0.23.0
 
