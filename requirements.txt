@@ -15,7 +15,6 @@ pandas>=2.0.0
 
 # Keyword extraction
 keybert>=0.8.0
-pydantic==2.10.6
 
 # LLM APIs (at least one required)
 google-generativeai>=0.7.0
