@@ -1,19 +1,17 @@
-# Virtual env
-venv/
-.venv/
+# Cache (keep this ignored)
+cache/
+*.pkl
 
 # Python
 __pycache__/
 *.pyc
 
-# Env files
-.env
+# Virtual env
+venv/
+.venv/
 
 # Gradio
 .gradio/
-
-# Cache
-cache/
 
 # OS
 .DS_Store
