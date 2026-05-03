@@ -1,17 +1,6 @@
-# Cache (keep this ignored)
 cache/
 *.pkl
-
-# Python
 __pycache__/
-*.pyc
-
-# Virtual env
-venv/
 .venv/
-
-# Gradio
+venv/
 .gradio/
-
-# OS
-.DS_Store
