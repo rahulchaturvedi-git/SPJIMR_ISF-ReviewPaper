@@ -1,3 +1,15 @@
+---
+title: SPJIMR Review Paper Pipeline
+emoji: 📊
+colorFrom: blue
+colorTo: purple
+sdk: gradio
+sdk_version: "4.44.0"
+python_version: "3.10"
+app_file: app.py
+pinned: false
+---
+
 # Scientific Topic Modelling with SPECTER2
 
 A research-grade web application for automated topic modelling of scientific papers using **SPECTER2 embeddings**, **UMAP**, **HDBSCAN**, and a **multi-agent AI Council** for label validation.
