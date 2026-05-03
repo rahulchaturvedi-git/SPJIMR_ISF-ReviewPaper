@@ -84,10 +84,10 @@ def run_hdbscan(reduced, min_cluster_size=10, max_cluster_size=60):
     Run HDBSCAN on UMAP-reduced embeddings.
     Returns (labels, probabilities, clusterer).
     """
-    import hdbscan
-    clusterer = hdbscan.HDBSCAN(
+    from sklearn.cluster import HDBSCAN
+    clusterer = HDBSCAN(
         min_cluster_size=min_cluster_size, max_cluster_size=max_cluster_size,
-        metric="euclidean", cluster_selection_method="eom", prediction_data=True,
+        metric="euclidean", cluster_selection_method="eom"
     )
     labels = clusterer.fit_predict(reduced)
     probabilities = clusterer.probabilities_
