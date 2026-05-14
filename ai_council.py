@@ -1,20 +1,18 @@
 """
 ai_council.py — Single-LLM multi-criteria evaluation for label selection.
 
-This module evaluates candidate cluster labels using ONE LLM called three times,
-each time with a different scoring criterion (not three separate agents or models):
+Evaluates candidate cluster labels using ONE LLM called three times,
+each with a different scoring criterion:
 
-  Criterion 1: Semantic Similarity  (0.40 weight) — Does label match paper content?
-  Criterion 2: Keyword Coverage     (0.30 weight) — Does label capture key topics?
-  Criterion 3: Clarity & Quality    (0.30 weight) — Is label professional & clear?
+  Criterion 1: Semantic Similarity  (0.40 weight)
+  Criterion 2: Keyword Coverage     (0.30 weight)
+  Criterion 3: Clarity & Quality    (0.30 weight)
+
+PARALLELIZATION:
+  - evaluate_label()  → 3 agent calls are submitted to a ThreadPoolExecutor in parallel.
+  - run_council()     → 3 candidate labels are evaluated in parallel (9 LLM calls total).
 
 All LLM calls use temperature=0 for reproducibility.
-
-Scoring:
-- Each criterion prompts the LLM to score 0–1 with an explicit numeric output rule.
-- Raw LLM scores are normalised from their natural 0.6–1.0 range to spread them out.
-- Final score = weighted average across 3 criteria.
-- Winner = candidate label with highest final score.
 """
 
 import os
@@ -22,6 +20,8 @@ import json
 import hashlib
 from pathlib import Path
 from typing import Optional, Tuple
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
 from labeling import call_llm
 from utils import (
     generate_council_cache_key,
@@ -40,26 +40,18 @@ WEIGHTS = {"semantic": 0.40, "keyword": 0.30, "clarity": 0.30}
 
 # ─── AGENT 1: SEMANTIC SIMILARITY ────────────────────────────────────────────
 
-def agent_semantic(cluster_id: int, label: str, top_papers: list[dict]) -> Tuple[float, str]:
-    """
-    Agent 1: Semantic Similarity
-    Score (0-1): How well does the label semantically match the cluster's papers?
-    
-    Uses LLM with explicit numeric output instruction and temperature=0.
-    """
+def agent_semantic(cluster_id: int, label: str, top_papers: list) -> Tuple[float, str]:
+    """Score (0-1): How well does the label semantically match the cluster's papers?"""
     cache_key = generate_council_cache_key(cluster_id, label, "semantic")
     cached = load_cached_score(cache_key)
     if cached:
-        print(f"[Agent Semantic] Cache hit for '{label[:40]}...'")
         return cached["normalized_score"], "cached"
-    
-    # Build paper context
+
     paper_context = "\n".join(
-        f"- {p['title']}: {p['abstract'][:500]}"
-        for p in top_papers[:5]  # Top 5 papers
+        f"- {p['title']}: {p['abstract'][:400]}"
+        for p in top_papers[:5]
     )
-    
-    # Explicit prompt with numeric-only output instruction
+
     prompt = f"""You are a semantic relevance evaluator for research papers.
 
 CLUSTER PAPERS (sample):
@@ -79,42 +71,34 @@ OUTPUT FORMAT:
 
 Be strict: avoid giving high scores (0.9+) unless truly excellent match.
 """
-    
     system = (
         "You are an expert evaluator of semantic relevance between text and research topics. "
         "Always output a numeric score between 0.0 and 1.0. Be objective and fair."
     )
-    
+
     try:
         response = call_llm(prompt, system=system)
         raw_score = extract_numeric_score(response)
         normalized_score = normalize_score(raw_score)
         save_cached_score(cache_key, normalized_score, raw_score)
-        print(f"[Agent Semantic] Label '{label[:30]}...' → Raw: {raw_score:.3f}, Normalized: {normalized_score:.3f}")
+        print(f"[Agent Semantic] '{label[:30]}' → raw={raw_score:.3f}, norm={normalized_score:.3f}")
         return normalized_score, response[:200]
     except Exception as e:
         print(f"[Agent Semantic] ERROR: {e}")
         return 0.5, f"Error: {e}"
 
 
-# ─── AGENT 2: KEYWORD COVERAGE ──────────────────────────────────────────────
+# ─── AGENT 2: KEYWORD COVERAGE ───────────────────────────────────────────────
 
-def agent_keyword_coverage(cluster_id: int, label: str, top_papers: list[dict]) -> Tuple[float, str]:
-    """
-    Agent 2: Keyword Coverage
-    Score (0-1): Does the label capture the key topics from paper titles?
-    
-    Uses LLM with explicit numeric output instruction and temperature=0.
-    """
+def agent_keyword_coverage(cluster_id: int, label: str, top_papers: list) -> Tuple[float, str]:
+    """Score (0-1): Does the label capture the key topics from paper titles?"""
     cache_key = generate_council_cache_key(cluster_id, label, "keyword")
     cached = load_cached_score(cache_key)
     if cached:
-        print(f"[Agent Keyword] Cache hit for '{label[:40]}...'")
         return cached["normalized_score"], "cached"
-    
-    # Build title list
+
     titles = "\n".join(f"- {p['title']}" for p in top_papers[:8])
-    
+
     prompt = f"""You are a keyword coverage evaluator for research clusters.
 
 PAPER TITLES in this cluster:
@@ -135,39 +119,32 @@ OUTPUT FORMAT:
 
 Be strict: papers on "A, B, C" need a label covering A, B, and C - not just "A".
 """
-    
     system = (
         "You are an expert in scientific keyword analysis and topic coverage evaluation. "
         "Always output a numeric score between 0.0 and 1.0. Be strict about coverage."
     )
-    
+
     try:
         response = call_llm(prompt, system=system)
         raw_score = extract_numeric_score(response)
         normalized_score = normalize_score(raw_score)
         save_cached_score(cache_key, normalized_score, raw_score)
-        print(f"[Agent Keyword] Label '{label[:30]}...' → Raw: {raw_score:.3f}, Normalized: {normalized_score:.3f}")
+        print(f"[Agent Keyword] '{label[:30]}' → raw={raw_score:.3f}, norm={normalized_score:.3f}")
         return normalized_score, response[:200]
     except Exception as e:
         print(f"[Agent Keyword] ERROR: {e}")
         return 0.5, f"Error: {e}"
 
 
-# ─── AGENT 3: CLARITY & ACADEMIC QUALITY ───────────────────────────────────
+# ─── AGENT 3: CLARITY & ACADEMIC QUALITY ─────────────────────────────────────
 
-def agent_clarity(cluster_id: int, label: str, top_papers: list[dict]) -> Tuple[float, str]:
-    """
-    Agent 3: Clarity & Academic Quality
-    Score (0-1): Is the label concise, clear, and publication-ready?
-    
-    Uses LLM with explicit numeric output instruction and temperature=0.
-    """
+def agent_clarity(cluster_id: int, label: str, top_papers: list) -> Tuple[float, str]:
+    """Score (0-1): Is the label concise, clear, and publication-ready?"""
     cache_key = generate_council_cache_key(cluster_id, label, "clarity")
     cached = load_cached_score(cache_key)
     if cached:
-        print(f"[Agent Clarity] Cache hit for '{label[:40]}...'")
         return cached["normalized_score"], "cached"
-    
+
     prompt = f"""You are an academic writing quality evaluator.
 
 PROPOSED LABEL: "{label}"
@@ -190,69 +167,98 @@ OUTPUT FORMAT:
 
 Penalize labels that are lists (many commas) or extremely long (15+ words).
 """
-    
     system = (
         "You are an expert academic editor and scientific communication specialist. "
         "Always output a numeric score between 0.0 and 1.0. Be strict about clarity and conciseness."
     )
-    
+
     try:
         response = call_llm(prompt, system=system)
         raw_score = extract_numeric_score(response)
         normalized_score = normalize_score(raw_score)
         save_cached_score(cache_key, normalized_score, raw_score)
-        print(f"[Agent Clarity] Label '{label[:30]}...' → Raw: {raw_score:.3f}, Normalized: {normalized_score:.3f}")
+        print(f"[Agent Clarity] '{label[:30]}' → raw={raw_score:.3f}, norm={normalized_score:.3f}")
         return normalized_score, response[:200]
     except Exception as e:
         print(f"[Agent Clarity] ERROR: {e}")
         return 0.5, f"Error: {e}"
 
 
-# ─── COUNCIL DECISION ────────────────────────────────────────────────────────
+# ─── COUNCIL DECISION ─────────────────────────────────────────────────────────
 
-def evaluate_label(cluster_id: int, label: str, top_papers: list[dict]) -> dict:
+def evaluate_label(cluster_id: int, label: str, top_papers: list) -> dict:
     """
-    Run all 3 agents on a single label candidate.
+    Run all 3 scoring agents on a single label candidate — IN PARALLEL.
     Returns dict with individual scores and weighted final score.
     """
-    sem_score, _ = agent_semantic(cluster_id, label, top_papers)
-    kw_score, _ = agent_keyword_coverage(cluster_id, label, top_papers)
-    cl_score, _ = agent_clarity(cluster_id, label, top_papers)
-    
-    # Weighted average
+    agents = {
+        "semantic": lambda: agent_semantic(cluster_id, label, top_papers),
+        "keyword":  lambda: agent_keyword_coverage(cluster_id, label, top_papers),
+        "clarity":  lambda: agent_clarity(cluster_id, label, top_papers),
+    }
+
+    scores = {}
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        futures = {executor.submit(fn): name for name, fn in agents.items()}
+        for future in as_completed(futures):
+            name = futures[future]
+            try:
+                score, _ = future.result()
+                scores[name] = score
+            except Exception as e:
+                print(f"[evaluate_label] Agent '{name}' failed: {e}")
+                scores[name] = 0.5
+
     final_score = (
-        WEIGHTS["semantic"] * sem_score
-        + WEIGHTS["keyword"] * kw_score
-        + WEIGHTS["clarity"] * cl_score
+        WEIGHTS["semantic"] * scores.get("semantic", 0.5)
+        + WEIGHTS["keyword"]  * scores.get("keyword",  0.5)
+        + WEIGHTS["clarity"]  * scores.get("clarity",  0.5)
     )
-    
+
     return {
         "label": label,
         "scores": {
-            "semantic": round(sem_score, 3),
-            "keyword": round(kw_score, 3),
-            "clarity": round(cl_score, 3),
-            "final": round(final_score, 3),
+            "semantic": round(scores.get("semantic", 0.5), 3),
+            "keyword":  round(scores.get("keyword",  0.5), 3),
+            "clarity":  round(scores.get("clarity",  0.5), 3),
+            "final":    round(final_score, 3),
         },
     }
 
 
-def run_council(cluster_id: int, candidates: dict, top_papers: list[dict]) -> dict:
+def run_council(cluster_id: int, candidates: dict, top_papers: list) -> dict:
     """
-    Run AI Council on all 3 label candidates (keyword, descriptive, concise).
+    Run AI Council on all 3 label candidates (keyword, descriptive, concise) — IN PARALLEL.
+    Each candidate's 3-agent evaluation also runs in parallel (see evaluate_label).
+    Total: up to 9 concurrent LLM calls per cluster.
+
     Returns dict with final label, scores, and justification.
     """
     print(f"\n[AI Council] Evaluating cluster {cluster_id}...")
     print(f"[AI Council] Candidates: {list(candidates.values())}")
-    
-    evaluated = {}
-    for approach, label in candidates.items():
-        evaluated[approach] = evaluate_label(cluster_id, label, top_papers)
-    
+
+    evaluated: dict = {}
+
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        futures = {
+            executor.submit(evaluate_label, cluster_id, label, top_papers): approach
+            for approach, label in candidates.items()
+        }
+        for future in as_completed(futures):
+            approach = futures[future]
+            try:
+                evaluated[approach] = future.result()
+            except Exception as e:
+                print(f"[run_council] Approach '{approach}' failed: {e}")
+                evaluated[approach] = {
+                    "label": candidates[approach],
+                    "scores": {"semantic": 0.5, "keyword": 0.5, "clarity": 0.5, "final": 0.5},
+                }
+
     # Select winner (highest final score)
     best_approach = max(evaluated, key=lambda k: evaluated[k]["scores"]["final"])
     best = evaluated[best_approach]
-    
+
     justification = (
         f"Selected '{best['label']}' ({best_approach}) "
         f"with score {best['scores']['final']:.3f} "
@@ -260,9 +266,9 @@ def run_council(cluster_id: int, candidates: dict, top_papers: list[dict]) -> di
         f"keyword={best['scores']['keyword']:.2f}, "
         f"clarity={best['scores']['clarity']:.2f})"
     )
-    
+
     print(f"[AI Council] WINNER: '{best['label']}' (score={best['scores']['final']:.3f})\n")
-    
+
     return {
         "final_label": best["label"],
         "winning_approach": best_approach,
@@ -278,76 +284,46 @@ def compute_label_confidence(council_result: dict) -> float:
     return round(avg, 3)
 
 
-# ─── DIAGNOSTIC TEST FUNCTION ────────────────────────────────────────────────
+# ─── DIAGNOSTIC TEST ──────────────────────────────────────────────────────────
 
-def run_diagnostic_test(cluster_id: int = 0, candidates: dict = None, top_papers: list = None) -> None:
+def run_diagnostic_test(cluster_id: int = 0, candidates: dict = None, top_papers: list = None):
     """
     Diagnostic function: Run AI Council on sample data WITHOUT caching.
-    Prints raw and normalized scores for verification.
-    
-    Usage:
-        # Delete cache first to see fresh LLM calls
-        import shutil
-        shutil.rmtree("cache/council", ignore_errors=True)
-        
-        from ai_council import run_diagnostic_test
-        run_diagnostic_test()
     """
     if candidates is None:
         candidates = {
-            "keyword": "Machine Learning Neural Networks Deep Learning Transformer Models Attention Mechanisms",
-            "descriptive": "Advanced neural network architectures and deep learning methodologies for sequential data processing",
-            "concise": "Deep Learning & Transformers",
+            "keyword":     "Machine Learning Neural Networks Deep Learning Transformer Models",
+            "descriptive": "Advanced neural network architectures for sequential data processing",
+            "concise":     "Deep Learning & Transformers",
         }
-    
     if top_papers is None:
         top_papers = [
-            {
-                "title": "Attention is All You Need",
-                "abstract": "We propose a new simple network architecture based on attention mechanisms..."
-            },
-            {
-                "title": "BERT: Pre-training of Deep Bidirectional Transformers",
-                "abstract": "We introduce BERT, a method of pre-training language representations..."
-            },
-            {
-                "title": "Language Models are Unsupervised Multitask Learners",
-                "abstract": "GPT-2 demonstrates strong performance on language modeling..."
-            },
+            {"title": "Attention is All You Need",
+             "abstract": "We propose a new network architecture based on attention mechanisms..."},
+            {"title": "BERT: Pre-training of Deep Bidirectional Transformers",
+             "abstract": "We introduce BERT, a method of pre-training language representations..."},
         ]
-    
-    print("\n" + "="*70)
-    print("AI COUNCIL DIAGNOSTIC TEST")
-    print("="*70)
-    print(f"\nCluster ID: {cluster_id}")
-    print(f"Candidates: {candidates}")
-    print(f"Sample Papers: {[p['title'] for p in top_papers]}\n")
-    
-    # Clear cache for this cluster to force fresh LLM calls
-    for approach in candidates.keys():
+
+    # Clear cache for fresh calls
+    for approach, label in candidates.items():
         for agent in ["semantic", "keyword", "clarity"]:
-            cache_key = generate_council_cache_key(cluster_id, candidates[approach], agent)
-            cache_file = COUNCIL_CACHE_DIR / f"{cache_key}.json"
-            if cache_file.exists():
-                cache_file.unlink()
-    
-    # Run council without cache
+            ck = generate_council_cache_key(cluster_id, label, agent)
+            cf = COUNCIL_CACHE_DIR / f"{ck}.json"
+            if cf.exists():
+                cf.unlink()
+
     result = run_council(cluster_id, candidates, top_papers)
-    
-    # Print detailed results
-    print("\n" + "─"*70)
+
+    print("\n" + "─" * 70)
     print("DETAILED SCORE BREAKDOWN:")
-    print("─"*70)
     for approach, eval_data in result["candidates"].items():
         scores = eval_data["scores"]
         print(f"\n{approach.upper()}:")
-        print(f"  Label: {eval_data['label']}")
+        print(f"  Label:       {eval_data['label']}")
         print(f"  Semantic:    {scores['semantic']:.3f}")
         print(f"  Keyword:     {scores['keyword']:.3f}")
         print(f"  Clarity:     {scores['clarity']:.3f}")
         print(f"  FINAL SCORE: {scores['final']:.3f}")
-    
-    print("\n" + "─"*70)
-    print(f"WINNER: {result['final_label']}")
+    print(f"\nWINNER: {result['final_label']}")
     print(f"Confidence: {compute_label_confidence(result):.3f}")
-    print("="*70 + "\n")
+    print("=" * 70 + "\n")
